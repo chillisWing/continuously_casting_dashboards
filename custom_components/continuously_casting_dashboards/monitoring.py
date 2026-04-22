@@ -172,7 +172,14 @@ class MonitoringManager:
                             entity_id = event.data.get('entity_id')
                             
                             # Check if the device is active and should be stopped
-                            if new_state.state.lower() not in ('on', 'true', 'home', 'open'):
+                            device_configs_list = self.devices.get(device, [])
+                            any_config_enabled = any(
+                                conf.get('switch_entity_state') == new_state.state
+                                or (not conf.get('switch_entity_state') and new_state.state.lower() in ('on', 'true', 'home', 'open'))
+                                for conf in device_configs_list
+                                if conf.get('switch_entity_id') == entity_id
+                            )
+                            if not any_config_enabled:
                                 # Find the device IP
                                 ip = await self._async_resolve_device_ip(device)
                                 if ip:
@@ -225,8 +232,15 @@ class MonitoringManager:
                 _LOGGER.warning("No active configuration for %s, skipping", target_device_name)
                 return
                 
-            active_config_info = self.active_device_configs[target_device_name]
-            current_config = active_config_info['config']
+            device_configs = self.devices[target_device_name]
+            current_config, _ = await self._async_get_active_config(target_device_name, device_configs)
+            # Refresh the stored config so future lookups are also correct
+            prev_url = self.active_device_configs.get(target_device_name, {}).get('config', {}).get('dashboard_url')
+            self.active_device_configs[target_device_name] = {
+                'config': current_config,
+                'instance_change': prev_url != current_config.get('dashboard_url'),
+                'last_updated': datetime.now()
+            }
             
             # Process this single device using the same logic as the main monitoring
             await self._process_single_device(target_device_name, ip, current_config, force_check=True)
@@ -722,8 +736,8 @@ class MonitoringManager:
                 
             ip = device_ip_map[device_name]
             
-            # Get the current device config based on the time window
-            current_config, is_in_window = self.time_window_checker.get_current_device_config(device_name, device_configs)
+            # Get the current device config based on the time window and entity state
+            current_config, is_in_window = await self._async_get_active_config(device_name, device_configs)
             
             # Store the active config for this device
             self.active_device_configs[device_name] = {
@@ -878,6 +892,28 @@ class MonitoringManager:
                 last_checked=datetime.now().isoformat(),
                 reconnect_attempts=0
             )
+
+    async def _async_get_active_config(self, device_name, device_configs):
+        """Select the config matching both the current time window and switch entity state."""
+        default_config, is_in_window = self.time_window_checker.get_current_device_config(
+            device_name, device_configs
+        )
+    
+        if not is_in_window:
+            return default_config, False
+    
+        # Among all in-window configs, prefer the first one whose switch state matches
+        for config in device_configs:
+            _, in_window = self.time_window_checker.get_current_device_config(
+                device_name, [config]
+            )
+            if in_window and await self.switch_checker.async_check_switch_entity(
+                device_name, config
+            ):
+                return config, True
+
+        # Nothing matched — return the time-based default (switch check will gate it)
+        return default_config, True
     
     async def async_update_device_configs(self):
         """Refresh active device configs from time windows and flag changed dashboards.
@@ -888,8 +924,8 @@ class MonitoringManager:
         updated_devices = []
         
         for device_name, device_configs in self.devices.items():
-            # Get the current device config based on the time window
-            current_config, is_in_window = self.time_window_checker.get_current_device_config(device_name, device_configs)
+            # Get the current device config based on the time window and entity state
+            current_config, is_in_window = await self._async_get_active_config(device_name, device_configs)
             
             # Check if this device already has an active config
             if device_name in self.active_device_configs:
